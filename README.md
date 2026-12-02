@@ -30,19 +30,40 @@
 
 ### 2. 获取账号信息
 
-对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
+新版 AnyRouter（包括 LinuxDO 登录）请直接按下面的 Cookie 格式配置。原来的在线生成器只写入 `cookies.session`，不能生成新版认证所需的 `new_api_refresh`。
 
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
+1. **AnyRouter**：只需要 `new_api_refresh` Cookie，不需要填写密码或 `api_user`。
+2. **AgentRouter 等旧版平台**：仍按原方式配置 `session` 和 `api_user`。
 
 #### 获取 Cookies：
 
 1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
+2. 使用 LinuxDO 登录你的账户
 3. 打开开发者工具 (F12)
 4. 切换到 "Application" 或 "存储" 选项卡
 5. 找到 "Cookies" 选项
-6. 复制所有 cookies
+6. 在 Name 列找到 `new_api_refresh`，复制同一行的 Value。它是 HttpOnly，不能用 `document.cookie` 获取，也不会出现在签到请求的 Cookie 请求头中。
+
+多账号直接填写：
+
+如果应用程序面板没有显示 `new_api_refresh`，在 Network 筛选 `auth/refresh` 并刷新已登录页面，从成功的 `POST /api/user/auth/refresh` 响应头 `Set-Cookie` 获取最新值（等号后、第一个分号前）。不要只复制 `new_api_has_session = 1`，它仅是登录标记。
+
+```json
+[
+  {
+    "name": "AnyRouter 账号一",
+    "cookies": {"new_api_refresh": "第一个账号的 Value"}
+  },
+  {
+    "name": "AnyRouter 账号二",
+    "cookies": {"new_api_refresh": "第二个账号的 Value"}
+  }
+]
+```
+
+保存到仓库 `Settings → Environments → production → ANYROUTER_ACCOUNTS`。每个账号使用独立浏览器配置或窗口登录、分别复制对应的值。
+
+⚠️ 刷新 Cookie 每次认证都会轮换。复制后关闭用于导出的窗口，不要点击“退出登录”；让签到脚本维护这份会话，日常访问另开会话。脚本会按账号保存最新 Cookie 到 `.auth_cookies`，Actions 会恢复与保存缓存，签到失败也会保存已轮换的值。更新 Secret 中的初始 Cookie 后自动使用新的会话缓存。
 
 #### 获取 API User：
 
@@ -81,8 +102,8 @@
 **字段说明**：
 
 - `email` + `password`：推荐的浏览器登录方式，`email` 也可填写用户名；登录成功后自动获取 cookies、用户标识与新版 Bearer 令牌
-- `cookies`：旧版平台可使用 session；新版 AnyRouter 需要重新登录后复制完整 cookies，脚本会通过会话刷新接口获取 Bearer 令牌
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `cookies`：AnyRouter 填写 `{"new_api_refresh":"对应账号的 Value"}`；旧版平台按原来的 session 配置
+- `api_user`：旧版平台 session 登录时用于请求头的 new-api-user 参数；新版 AnyRouter 和邮箱密码登录均可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -92,7 +113,7 @@
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
-> 🔄 AnyRouter 新版适配：签到接口已改为 `POST /api/user/checkin`，登录页为 `/sign-in`，认证使用 `Authorization: Bearer <access_token>`。邮箱密码配置无需修改。旧的 `session` Cookie 已不能用于新版认证；Cookie 登录需重新获取完整值，且刷新会话时 Cookie 可能轮换，定时执行推荐使用邮箱密码。如果 `PROVIDERS` 显式写了旧 `sign_in_path`，请改成 `/api/user/checkin` 或删除该字段以使用内置配置。
+> 🔄 AnyRouter 新版适配：签到接口为 `POST /api/user/checkin`，认证通过 `new_api_refresh` 换取 Bearer 令牌。原生成器的 `session` 不能代替刷新 Cookie；LinuxDO 登录不需要提供账号密码。如果 `PROVIDERS` 显式写了旧 `sign_in_path`，请改成 `/api/user/checkin` 或删除该字段以使用内置配置。
 
 如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
 

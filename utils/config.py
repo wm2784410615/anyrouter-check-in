@@ -212,7 +212,9 @@ def load_accounts_config() -> list[AccountConfig] | None:
 
 			if 'api_user' not in account_dict:
 				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
+				# 新版 AnyRouter 由刷新 Cookie 确认用户，不再要求手工填写用户 ID。
+				uses_new_auth = account_dict.get('provider', 'anyrouter') == 'anyrouter'
+				if not has_login and not uses_new_auth:
 					print(
 						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
 					)

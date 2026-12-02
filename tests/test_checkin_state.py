@@ -41,11 +41,12 @@ def test_balance_hash_is_stable_for_equivalent_balances():
 
 
 @pytest.mark.parametrize('browser_token', [None, 'browser-token'])
-def test_new_anyrouter_auth_and_checkin_flow(monkeypatch, browser_token, capsys):
+def test_new_anyrouter_auth_and_checkin_flow(monkeypatch, browser_token, capsys, tmp_path):
 	"""验证刷新令牌、浏览器令牌两种入口，以及签到前后余额查询。"""
 	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.chdir(tmp_path)
 	provider = AppConfig.load_from_env().providers['anyrouter']
-	cookies = {'refresh': 'test-cookie'}
+	cookies = {'new_api_refresh': 'test-cookie'}
 	account = AccountConfig(cookies=cookies, api_user='123')
 	requests = []
 
@@ -98,11 +99,13 @@ def test_checkin_response_does_not_report_false_success(payload, expected):
 	assert execute_check_in(client, '测试账号', provider, {}) is expected
 
 
-def test_expired_refresh_cookie_stops_before_checkin(monkeypatch, capsys):
+@pytest.mark.parametrize('cookie_name', ['session', 'new_api_refresh'])
+def test_expired_refresh_cookie_stops_before_checkin(monkeypatch, capsys, tmp_path, cookie_name):
 	"""刷新失败时不能继续签到，也不能把失效会话误报为成功。"""
 	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.chdir(tmp_path)
 	provider = AppConfig.load_from_env().providers['anyrouter']
-	cookies = {'session': 'old-cookie'}
+	cookies = {cookie_name: 'old-cookie'}
 	account = AccountConfig(cookies=cookies, api_user='123')
 	requests = []
 
@@ -114,8 +117,53 @@ def test_expired_refresh_cookie_stops_before_checkin(monkeypatch, capsys):
 	# Client 的上下文由被测函数持有，避免重复进入同一个实例。
 	with patch('checkin.httpx.Client', return_value=httpx.Client(transport=httpx.MockTransport(respond))):
 		assert run_check_in_requests(cookies, account, '测试账号', provider) == (False, None, None)
-	assert requests == ['/api/user/auth/refresh']
-	assert '邮箱密码登录' in capsys.readouterr().out
+	assert requests == ([] if cookie_name == 'session' else ['/api/user/auth/refresh'])
+	assert 'new_api_refresh' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('checkin_status', [200, 500])
+def test_rotating_refresh_cookie_is_persisted_for_each_account(monkeypatch, tmp_path, checkin_status, capsys):
+	"""多账号重复执行必须使用各自最新 Cookie；签到失败也不能丢失已轮换的值。"""
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.chdir(tmp_path)
+	provider = AppConfig.load_from_env().providers['anyrouter']
+	requests = []
+	real_client = httpx.Client
+
+	def respond(request):
+		# 校验真实 Cookie 路径与单个请求中的同名 Cookie 数量。
+		if request.url.path == '/api/user/auth/refresh':
+			cookie = request.headers['cookie']
+			assert cookie.count('new_api_refresh=') == 1
+			value = cookie.split('new_api_refresh=', 1)[1].split(';', 1)[0]
+			requests.append(value)
+			return httpx.Response(
+				200,
+				json={'success': True, 'data': {'access_token': 'test-token'}},
+				headers={'set-cookie': f'new_api_refresh={value}-next; Path=/api/user/auth; HttpOnly'},
+			)
+		assert 'new_api_refresh' not in request.headers.get('cookie', '')
+		assert request.headers['authorization'] == 'Bearer test-token'
+		if request.url.path == '/api/user/self':
+			return httpx.Response(200, json={'success': True, 'data': {'quota': 500000}})
+		return httpx.Response(checkin_status, json={'success': checkin_status == 200})
+
+	# 四次调用模拟两个账号分别执行两轮，不连接真实站点。
+	with patch(
+		'checkin.httpx.Client', side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(respond))
+	):
+		for seed in ['first', 'second', 'first', 'second']:
+			cookies = {'new_api_refresh': seed}
+			account = AccountConfig(cookies=cookies)
+			success, _, _ = run_check_in_requests(cookies, account, '测试账号', provider)
+			assert success is (checkin_status == 200)
+	assert requests == ['first', 'second', 'first-next', 'second-next']
+	assert len(list(Path('.auth_cookies').glob('*.json'))) == 2
+	assert all(
+		'second-next-next' in p.read_text() or 'first-next-next' in p.read_text()
+		for p in Path('.auth_cookies').glob('*.json')
+	)
+	assert 'test-token' not in capsys.readouterr().out
 
 
 @pytest.mark.asyncio

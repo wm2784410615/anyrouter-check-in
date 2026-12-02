@@ -10,6 +10,11 @@ on:
         default: false
         type: boolean
 
+# 同一分支串行签到，避免两个任务同时轮换同一账号的刷新 Cookie。
+concurrency:
+  group: checkin-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   checkin:
     runs-on: ubuntu-latest
@@ -80,6 +85,15 @@ jobs:
         restore-keys: |
           browser-profiles-${{ runner.os }}-
 
+    # 每次运行恢复最近的刷新 Cookie，缓存与代码提交分开管理。
+    - name: 恢复登录 Cookie 缓存
+      uses: actions/cache/restore@v5
+      with:
+        path: .auth_cookies
+        key: auth-cookies-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          auth-cookies-${{ runner.os }}-${{ github.ref_name }}-
+
     - name: 配置代理
       env:
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
@@ -115,6 +129,14 @@ jobs:
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+
+    # 即使签到失败也保存已经轮换的 Cookie，每次使用新的缓存键。
+    - name: 保存登录 Cookie 缓存
+      if: always() && hashFiles('.auth_cookies/*.json') != ''
+      uses: actions/cache/save@v5
+      with:
+        path: .auth_cookies
+        key: auth-cookies-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     - name: 上传调试截图
       if: always() && env.DEBUG_MODE == 'true'

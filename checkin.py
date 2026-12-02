@@ -9,6 +9,8 @@ import json
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -254,6 +256,12 @@ def get_user_info(client, headers, user_info_url: str):
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
 		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+	except json.JSONDecodeError:
+		# 用户信息返回 HTML 验证页时明确提示，便于排查 AgentRouter 的代理或 WAF。
+		return {
+			'success': False,
+			'error': f'用户信息接口返回非 JSON，请检查站点验证页、代理与接口路径（HTTP {response.status_code}）',
+		}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
@@ -476,11 +484,43 @@ def run_check_in_requests(
 			if access_token_override:
 				headers['Authorization'] = f'Bearer {access_token_override}'
 			elif provider_config.auth_refresh_path:
+				# 新版刷新 Cookie 是 HttpOnly；旧生成器的 session 不能代替它。
+				refresh_cookie = all_cookies.get('new_api_refresh')
+				if not isinstance(refresh_cookie, str) or not refresh_cookie:
+					print(
+						f'[FAILED] {account_name}: 缺少 new_api_refresh。请从 F12 → Application → Cookies 复制该字段；原生成器只生成 session，无法用于新版 AnyRouter'
+					)
+					return False, None, None
+				# 每份初始 Cookie 使用独立缓存；修改 Secret 中的 Cookie 后会自动启用新会话。
+				cache_key = hashlib.sha256(f'{provider_config.domain}\0{refresh_cookie}'.encode()).hexdigest()
+				cache_file = Path('.auth_cookies') / f'{cache_key}.json'
+				if cache_file.exists():
+					cached = json.loads(cache_file.read_text(encoding='utf-8'))
+					if isinstance(cached, str) and cached:
+						refresh_cookie = cached
+				# 保持服务端的 Cookie 路径，避免同名 Cookie 在请求中重复出现。
+				client.cookies.delete('new_api_refresh')
+				client.cookies.set(
+					'new_api_refresh',
+					refresh_cookie,
+					domain=urlsplit(provider_config.domain).hostname or '',
+					path='/api/user/auth',
+				)
 				refresh_url = f'{provider_config.domain}{provider_config.auth_refresh_path}'
 				response = client.post(refresh_url, headers=headers, timeout=30)
+				# 服务端已轮换 Cookie，就必须立即保存，即使后续签到或余额查询失败。
+				rotated_cookie = response.cookies.get('new_api_refresh')
+				if response.status_code == 200 and rotated_cookie:
+					cache_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+					temporary_file = cache_file.with_suffix('.tmp')
+					with os.fdopen(
+						os.open(temporary_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8'
+					) as f:
+						json.dump(rotated_cookie, f)
+					temporary_file.replace(cache_file)
 				if response.status_code != 200:
 					print(
-						f'[FAILED] {account_name}: 会话刷新失败（HTTP {response.status_code}），请重新登录获取完整 cookies，或使用邮箱密码登录'
+						f'[FAILED] {account_name}: 会话刷新失败（HTTP {response.status_code}），请通过 LinuxDO 重新登录并复制最新 new_api_refresh；不要填写旧 session'
 					)
 					return False, None, None
 				payload = response.json()
