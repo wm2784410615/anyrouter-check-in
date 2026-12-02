@@ -25,7 +25,15 @@ class NotificationKit:
 		self.telegram_bot_token = os.getenv('TELEGRAM_BOT_TOKEN')
 		self.telegram_chat_id = os.getenv('TELEGRAM_CHAT_ID')
 		self.bark_key = os.getenv('BARK_KEY')
-		self.bark_server = os.getenv('BARK_SERVER', 'https://api.day.app')
+		# Actions 未设置可选 Secret 时传入空串，仍使用 Bark 官方服务器。
+		self.bark_server = os.getenv('BARK_SERVER', '').strip() or 'https://api.day.app'
+		# 默认只推送实际获得签到奖励的账号；填 false 可恢复全部通知。
+		self.bark_success_only = (os.getenv('BARK_SUCCESS_ONLY') or 'true').strip().lower() in {
+			'1',
+			'true',
+			'yes',
+			'on',
+		}
 
 	def _post_json(self, service: str, url: str, data: dict[str, Any]) -> httpx.Response:
 		with httpx.Client(timeout=30.0) as client:
@@ -157,7 +165,10 @@ class NotificationKit:
 
 		self._post_json('Bark', url, data)
 
-	def push_message(self, title: str, content: str, msg_type: Literal['text', 'html'] = 'text'):
+	def push_message(
+		self, title: str, content: str, msg_type: Literal['text', 'html'] = 'text', *, bark_content: str | None = None
+	):
+		"""其他渠道发送原通知，Bark 可单独使用成功签到内容。"""
 		notifications = [
 			('Email', lambda: self.send_email(title, content, msg_type)),
 			('PushPlus', lambda: self.send_pushplus(title, content)),
@@ -167,10 +178,20 @@ class NotificationKit:
 			('WeChat Work', lambda: self.send_wecom(title, content)),
 			('Gotify', lambda: self.send_gotify(title, content)),
 			('Telegram', lambda: self.send_telegram(title, content)),
-			('Bark', lambda: self.send_bark(title, content)),
+			(
+				'Bark',
+				lambda: self.send_bark(
+					'AnyRouter 签到成功' if self.bark_success_only else title,
+					(bark_content or '') if self.bark_success_only else content,
+				),
+			),
 		]
 
 		for name, func in notifications:
+			# 无奖励时不调用 Bark 接口，失败或重复签到也不会发消息。
+			if name == 'Bark' and self.bark_success_only and not bark_content:
+				print('[Bark]: 本次没有成功领取签到奖励，跳过推送')
+				continue
 			try:
 				func()
 				print(f'[{name}]: Message push successful!')

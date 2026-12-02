@@ -360,6 +360,9 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 
 - `BARK_KEY`: Bark 应用的 Key（APP 打开时即可看到）
 - `BARK_SERVER`: 自建 Bark 服务器地址 (可选，默认: https://api.day.app)
+- `BARK_SUCCESS_ONLY`: 默认 `true`，只推送本次成功且获得签到奖励的账号；失败、今日已签到和仅使用额度时不推送。填 `false` 可恢复所有通知。
+
+最少配置：在 `Settings → Environments → production → Environment secrets` 添加 `BARK_KEY`。例如 Bark App 显示 `https://api.day.app/你的Key/这里改成你自己的推送内容`，只取其中的 `你的Key`。使用官方服务时，`BARK_SERVER` 留空即可。多个账号成功签到会合并成一条 Bark 消息。
 
 配置步骤：
 

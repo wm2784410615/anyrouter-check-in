@@ -1,10 +1,12 @@
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+
+import checkin as checkin_module
 
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
@@ -182,3 +184,35 @@ async def test_fresh_waf_cookies_replace_old_configured_values(monkeypatch):
 		'session': 'session-cookie',
 		'acw_tc': 'fresh',
 	}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('states', [['reward', 'already', 'failed'], ['already', 'failed'], ['failed']])
+async def test_main_bark_only_contains_accounts_with_rewards(monkeypatch, states):
+	"""混合多账号结果时，只有真实成功领取奖励的账号进入 Bark 内容。"""
+	monkeypatch.setenv('DEBUG_MODE', 'false')
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	accounts = [AccountConfig(cookies={}, name=state) for state in states]
+	monkeypatch.setattr(checkin_module, 'load_accounts_config', lambda: accounts)
+	monkeypatch.setattr(checkin_module, 'load_balance_hash', lambda: None)
+	monkeypatch.setattr(checkin_module, 'save_balance_hash', MagicMock())
+	sender = MagicMock()
+	monkeypatch.setattr(checkin_module.notify, 'push_message', sender)
+
+	async def account_result(account, index, app_config):
+		# 模拟成功奖励、只有消耗的重复签到、认证失败，不调用真实签到接口。
+		if account.name == 'failed':
+			return False, None, {'success': False, 'error': 'Unauthorized'}
+		before = {'success': True, 'quota': 100, 'used_quota': 20, 'display': '余额'}
+		after = {**before, 'quota': 125} if account.name == 'reward' else {**before, 'quota': 80, 'used_quota': 40}
+		return True, before, after
+
+	monkeypatch.setattr(checkin_module, 'check_in_account', account_result)
+	with pytest.raises(SystemExit) as stopped:
+		await checkin_module.main()
+	assert stopped.value.code == (0 if any(state != 'failed' for state in states) else 1)
+	bark_body = sender.call_args.kwargs['bark_content']
+	assert ('reward' in bark_body) is ('reward' in states)
+	assert 'already' not in bark_body and 'failed' not in bark_body
+	if 'reward' in states:
+		assert '签到获得: +$25.00' in bark_body

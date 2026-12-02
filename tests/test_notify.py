@@ -175,7 +175,55 @@ def test_push_message(notification_kit, monkeypatch):
 		mocks[method_name] = method_mock
 		monkeypatch.setattr(notification_kit, method_name, method_mock)
 
-	notification_kit.push_message('测试标题', '测试内容')
+	# 通知通道测试包含明确的成功内容，符合 Bark 的默认过滤规则。
+	notification_kit.push_message('测试标题', '测试内容', bark_content='测试内容')
 
 	for method_mock in mocks.values():
 		assert method_mock.called
+
+
+@pytest.mark.parametrize(
+	'mode, success_body, expected_body',
+	[
+		('true', '', None),
+		('', None, None),
+		('true', '账号一签到获得 $25', '账号一签到获得 $25'),
+		('false', None, '账号二签到失败'),
+	],
+)
+def test_bark_success_filter_keeps_other_channels(monkeypatch, mode, success_body, expected_body):
+	"""Bark 仅发送成功内容；失败不调用 Bark，其他通知渠道仍收到原通知。"""
+	monkeypatch.setenv('BARK_SUCCESS_ONLY', mode)
+	kit = NotificationKit()
+	mocks = {}
+	for method in [
+		'send_email',
+		'send_pushplus',
+		'send_serverPush',
+		'send_dingtalk',
+		'send_feishu',
+		'send_wecom',
+		'send_gotify',
+		'send_telegram',
+		'send_bark',
+	]:
+		# 用本地替身隔离所有发送渠道，不触发真实推送。
+		mocks[method] = MagicMock()
+		monkeypatch.setattr(kit, method, mocks[method])
+	kit.push_message('签到结果', '账号二签到失败', bark_content=success_body)
+	assert mocks['send_email'].called
+	if expected_body is None:
+		mocks['send_bark'].assert_not_called()
+	else:
+		assert mocks['send_bark'].call_args.args[1] == expected_body
+
+
+def test_empty_bark_server_uses_official_api(monkeypatch, mock_httpx_client):
+	"""Actions 的可选 Secret 留空时，Bark 仍能使用官方接口。"""
+	monkeypatch.setenv('BARK_KEY', 'test-key')
+	monkeypatch.setenv('BARK_SERVER', '')
+	kit = NotificationKit()
+	kit.send_bark('签到成功', '账号一获得 $25')
+	client, _ = mock_httpx_client
+	assert client.post.call_args.args[0] == 'https://api.day.app/push'
+	assert client.post.call_args.kwargs['json']['device_key'] == 'test-key'

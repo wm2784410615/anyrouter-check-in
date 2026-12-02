@@ -683,7 +683,13 @@ async def main():
 	if current_balance_hash:
 		save_balance_hash(current_balance_hash)
 
-	if need_notify and notification_content:
+	# Bark 单独汇总本次成功且获得奖励的账号，忽略失败、重复签到和浮点误差。
+	bark_content = '\n\n'.join(
+		format_check_in_notification(detail)
+		for detail in account_check_in_details.values()
+		if detail['success'] and round(detail['check_in_reward'], 2) > 0
+	)
+	if (need_notify and notification_content) or bark_content:
 		summary = [
 			'[STATS] Check-in result statistics:',
 			f'[SUCCESS] Success: {success_count}/{total_count}',
@@ -713,7 +719,7 @@ async def main():
 			notify_content += f'\n\n{screenshot_hint}'
 
 		print(notify_content)
-		notify.push_message('AnyRouter Check-in Alert', notify_content, msg_type='text')
+		notify.push_message('AnyRouter Check-in Alert', notify_content, msg_type='text', bark_content=bark_content)
 		print('[NOTIFY] Notification sent due to failures or balance changes')
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')

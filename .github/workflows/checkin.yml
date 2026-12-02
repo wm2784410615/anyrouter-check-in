@@ -127,6 +127,8 @@ jobs:
         GOTIFY_PRIORITY: ${{ secrets.GOTIFY_PRIORITY }}
         BARK_KEY: ${{ secrets.BARK_KEY }}
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
+        # 未填写时默认只推送成功领取签到奖励的账号。
+        BARK_SUCCESS_ONLY: ${{ secrets.BARK_SUCCESS_ONLY }}
       run: |
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
 
