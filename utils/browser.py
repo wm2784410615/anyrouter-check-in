@@ -141,8 +141,11 @@ _OPEN_EMAIL_FORM_JS = """() => {
 
 @dataclass(frozen=True)
 class BrowserLoginResult:
+	"""登录结果：同时支持旧版 cookies 和新版 Bearer 令牌。"""
+
 	cookies: dict[str, str]
 	api_user: str | None = None
+	access_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -384,22 +387,41 @@ def _extract_user_profile(payload: object) -> dict | None:
 
 
 async def _parse_user_self_response(response) -> dict | None:
-	if USER_SELF_API_SUFFIX not in response.url or response.status != 200:
+	"""从用户信息或新版会话刷新响应中取得用户与令牌。"""
+	path = response.url.split('?', 1)[0].rstrip('/')
+	if not path.endswith((USER_SELF_API_SUFFIX, '/api/user/auth/refresh')) or response.status != 200:
 		return None
 	try:
 		payload = await response.json()
 	except Exception:  # nosec B110
 		return None
-	return _extract_user_profile(payload)
+	if path.endswith('/api/user/auth/refresh'):
+		# 新版刷新响应把用户放在 data.user，令牌放在 data.access_token。
+		bundle = payload.get('data') if isinstance(payload, dict) and payload.get('success') is True else None
+		if not isinstance(bundle, dict):
+			return None
+		profile = _extract_user_profile(bundle.get('user'))
+		token = bundle.get('access_token')
+		return {**profile, 'access_token': token} if profile and isinstance(token, str) and token else None
+
+	profile = _extract_user_profile(payload)
+	if profile:
+		# 复用页面已经验证成功的令牌，避免额外刷新导致浏览器中的 cookies 过期。
+		authorization = response.request.headers.get('authorization', '')
+		if authorization.lower().startswith('bearer '):
+			profile = {**profile, 'access_token': authorization[7:]}
+	return profile
 
 
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
+	"""兼容旧版控制台与新版登录成功后的页面路径。"""
 	url = page.url.lower()
-	if CONSOLE_PATH in url:
-		return True
 	if '/login' in url or '/signin' in url or '/sign-in' in url:
 		return False
+	# 仅检查路径，避免把登录页 redirect 参数中的 /console 误认为登录成功。
+	path = url.split('?', 1)[0].rstrip('/')
+	if CONSOLE_PATH in path or path.endswith(('/dashboard', '/wallet', '/profile', '/keys')):
+		return True
 
 	try:
 		if await page.locator('.semi-card button:has(.semi-icon-mail)').first.is_visible():
@@ -428,7 +450,7 @@ async def wait_for_logged_in(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_
 
 
 async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
-	"""跳转 /console 并拦截 /api/user/self，用浏览器会话确认登录用户。"""
+	"""跳转控制台，拦截用户信息或会话刷新响应，确认用户并保留新版令牌。"""
 	verify_timeout = min(timeout_ms, SESSION_WAIT_TIMEOUT_MS)
 	captured_profile: dict | None = None
 	verified = asyncio.Event()

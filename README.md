@@ -80,8 +80,8 @@
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
+- `email` + `password`：推荐的浏览器登录方式，`email` 也可填写用户名；登录成功后自动获取 cookies、用户标识与新版 Bearer 令牌
+- `cookies`：旧版平台可使用 session；新版 AnyRouter 需要重新登录后复制完整 cookies，脚本会通过会话刷新接口获取 Bearer 令牌
 - `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
@@ -91,6 +91,8 @@
 - 如果未提供 `provider` 字段，默认使用 `anyrouter`（向后兼容）
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
+
+> 🔄 AnyRouter 新版适配：签到接口已改为 `POST /api/user/checkin`，登录页为 `/sign-in`，认证使用 `Authorization: Bearer <access_token>`。邮箱密码配置无需修改。旧的 `session` Cookie 已不能用于新版认证；Cookie 登录需重新获取完整值，且刷新会话时 Cookie 可能轮换，定时执行推荐使用邮箱密码。如果 `PROVIDERS` 显式写了旧 `sign_in_path`，请改成 `/api/user/checkin` 或删除该字段以使用内置配置。
 
 如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
 
@@ -235,6 +237,7 @@
 - `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
 - `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
+- `auth_refresh_path` (可选)：会话刷新接口，默认不启用；内置 AnyRouter 为 `/api/user/auth/refresh`，Cookie 登录时自动获取 Bearer 令牌
 - `bypass_method` (可选)：WAF 绕过方法
   - `"waf_cookies"`：使用 CloakBrowser 打开浏览器获取 WAF cookies 后再执行签到
   - 不设置或 `null`：直接使用用户 cookies 执行签到（适合无 WAF 保护的网站）
@@ -259,7 +262,9 @@
 
 - `anyrouter`：
   - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `login_path: "/sign-in"`
+  - `sign_in_path: "/api/user/checkin"`
+  - `auth_refresh_path: "/api/user/auth/refresh"`
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）

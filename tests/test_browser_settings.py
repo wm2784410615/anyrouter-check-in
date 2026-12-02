@@ -1,9 +1,10 @@
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from utils.browser import launch_login_context, load_browser_login_settings
+from utils.browser import _parse_user_self_response, is_logged_in, launch_login_context, load_browser_login_settings
 
 
 def test_browser_login_settings_records_profile_persistence(monkeypatch, tmp_path):
@@ -98,3 +99,35 @@ async def test_launch_login_context_closes_browser_for_ephemeral_context(monkeyp
 	assert context.closed is True
 	assert browser.closed is True
 	assert not settings.profile_dir.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/dashboard', '/wallet', '/profile', '/console', '/sign-in?redirect=/console'])
+async def test_new_and_legacy_login_redirects(path):
+	"""新版控制台可识别，登录页的 redirect 参数不会被误判。"""
+	# 此测试只需要 url，用最小页面替身隔离浏览器运行时。
+	page: Any = SimpleNamespace(url=f'https://example.com{path}')
+	assert await is_logged_in(page) is (not path.startswith('/sign-in'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['refresh', 'self'])
+async def test_browser_verification_captures_new_access_token(source):
+	"""从实际新版刷新响应或已认证请求中保留令牌，HTTP 阶段无需再次刷新。"""
+	profile = {'id': 123, 'username': 'test'}
+	payload = {
+		'success': True,
+		'data': {'user': profile, 'access_token': 'test-token'} if source == 'refresh' else profile,
+	}
+
+	async def response_json():
+		# 只模拟响应结构，不包含真实账号数据。
+		return payload
+
+	response = SimpleNamespace(
+		url='https://example.com/api/user/auth/refresh' if source == 'refresh' else 'https://example.com/api/user/self',
+		status=200,
+		json=response_json,
+		request=SimpleNamespace(headers={'authorization': 'Bearer test-token'}),
+	)
+	assert await _parse_user_self_response(response) == {**profile, 'access_token': 'test-token'}

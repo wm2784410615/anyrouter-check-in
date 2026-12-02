@@ -214,8 +214,9 @@ async def login_with_credentials(
 			return None
 
 		cookies = await context.cookies()
+		# 有效 Cookie 使用必填字段，保持登录结果的键和值均为字符串。
 		all_cookies = {
-			cookie.get('name'): cookie.get('value') for cookie in cookies if cookie.get('name') and cookie.get('value')
+			cookie['name']: cookie['value'] for cookie in cookies if cookie.get('name') and cookie.get('value')
 		}
 		api_user = str(user_profile['id']) if user_profile.get('id') is not None else None
 
@@ -224,7 +225,8 @@ async def login_with_credentials(
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
 		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		# 新版页面通过 Bearer 认证，直接复用验证登录时取得的令牌。
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=user_profile.get('access_token'))
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
@@ -274,7 +276,8 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	else:
 		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
 
-	return {**waf_cookies, **user_cookies}
+	# 浏览器刚取得的 WAF cookies 应覆盖配置中可能已经过期的同名值。
+	return {**user_cookies, **waf_cookies}
 
 
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
@@ -292,24 +295,40 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	if response.status_code == 200:
 		try:
 			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
+			# 新版明确使用 success；旧版服务商仍兼容 ret/code，非法响应不能算成功。
+			if not isinstance(result, dict):
+				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+				return False
+			success = (
+				result.get('success') is True
+				if 'success' in result
+				else result.get('ret') == 1 or result.get('code') == 0
+			)
+			if success:
 				print(f'[SUCCESS] {account_name}: Check-in successful!')
 				return True
 			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
-				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
+				error_msg = str(
+					result.get('msg') or result.get('message') or result.get('message_key') or 'Unknown error'
+				)
+				# 新版每日重复签到提示也视为任务完成，不重复领取奖励。
+				already_checked_keywords = [
+					'已经签到',
+					'已签到',
+					'重复签到',
+					'already checked',
+					'already signed',
+					'you can only check in once per day',
+				]
 				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
 					print(f'[SUCCESS] {account_name}: Already checked in today')
 					return True
 				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
 				return False
 		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
+			# WAF 验证页面也可能返回 HTTP 200，不能凭页面包含 success 判断成功。
+			print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+			return False
 	else:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
 		return False
@@ -365,6 +384,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	# 邮箱密码优先
 	all_cookies = None
 	resolved_api_user: str | None = None
+	# 邮箱密码登录会同时返回新版会话令牌。
+	access_token: str | None = None
 	auth_method = None
 	if account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
@@ -379,6 +400,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
+			access_token = login_result.access_token
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -402,6 +424,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		account_name,
 		provider_config,
 		api_user_override=resolved_api_user,
+		access_token_override=access_token,
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -413,6 +436,7 @@ def run_check_in_requests(
 	provider_config,
 	*,
 	api_user_override: str | None = None,
+	access_token_override: str | None = None,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -447,6 +471,25 @@ def run_check_in_requests(
 			api_user = api_user_override or account.api_user
 			if api_user:
 				headers[provider_config.api_user_key] = api_user
+
+			# 邮箱登录复用浏览器令牌；仅 cookies 登录时调用新版刷新接口。
+			if access_token_override:
+				headers['Authorization'] = f'Bearer {access_token_override}'
+			elif provider_config.auth_refresh_path:
+				refresh_url = f'{provider_config.domain}{provider_config.auth_refresh_path}'
+				response = client.post(refresh_url, headers=headers, timeout=30)
+				if response.status_code != 200:
+					print(
+						f'[FAILED] {account_name}: 会话刷新失败（HTTP {response.status_code}），请重新登录获取完整 cookies，或使用邮箱密码登录'
+					)
+					return False, None, None
+				payload = response.json()
+				bundle = payload.get('data') if isinstance(payload, dict) and payload.get('success') is True else None
+				token = bundle.get('access_token') if isinstance(bundle, dict) else None
+				if not isinstance(token, str) or not token:
+					print(f'[FAILED] {account_name}: 会话刷新未返回有效 access_token，请重新登录')
+					return False, None, None
+				headers['Authorization'] = f'Bearer {token}'
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)

@@ -47,3 +47,16 @@ def test_provider_from_dict_inherits_profile_persistence_from_defaults():
 	)
 
 	assert provider.persist_profile is True
+
+
+def test_anyrouter_new_api_defaults_and_domain_override(monkeypatch):
+	"""仅覆盖 AnyRouter 域名时，仍继承新版登录、签到与刷新接口。"""
+	monkeypatch.setenv('PROVIDERS', json.dumps({'anyrouter': {'domain': 'https://mirror.example.com'}}))
+	config = AppConfig.load_from_env()
+	provider = config.providers['anyrouter']
+	assert provider.login_path == '/sign-in'
+	assert provider.sign_in_path == '/api/user/checkin'
+	assert provider.auth_refresh_path == '/api/user/auth/refresh'
+	assert config.providers['agentrouter'].sign_in_path is None
+	assert config.providers['agentrouter'].auth_refresh_path is None
+	assert ProviderConfig(name='legacy', domain='https://legacy.example.com').auth_refresh_path is None

@@ -23,6 +23,8 @@ class ProviderConfig:
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
 	persist_profile: bool = False
+	# 新版站点通过刷新会话获取 Bearer 令牌，旧版服务商保持 cookies 认证。
+	auth_refresh_path: str | None = None
 
 	def __post_init__(self):
 		required_waf_cookies = set()
@@ -61,6 +63,7 @@ class ProviderConfig:
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
 			use_proxy=data.get('use_proxy', default_use_proxy),
 			persist_profile=data.get('persist_profile', default_persist_profile),
+			auth_refresh_path=data.get('auth_refresh_path', defaults.auth_refresh_path if defaults else None),
 		)
 
 	def needs_waf_cookies(self) -> bool:
@@ -85,14 +88,16 @@ class AppConfig:
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',
-				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				# 适配新版 AnyRouter 的登录页、签到接口和会话刷新接口。
+				login_path='/sign-in',
+				sign_in_path='/api/user/checkin',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
 				use_proxy=False,
 				persist_profile=True,
+				auth_refresh_path='/api/user/auth/refresh',
 			),
 			'agentrouter': ProviderConfig(
 				name='agentrouter',

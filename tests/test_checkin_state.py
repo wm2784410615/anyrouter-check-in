@@ -1,10 +1,16 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+import pytest
 
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
-from checkin import generate_balance_hash
+from checkin import execute_check_in, generate_balance_hash, prepare_cookies, run_check_in_requests
+from utils.config import AccountConfig, AppConfig, ProviderConfig
 
 
 def test_balance_hash_changes_when_quota_changes():
@@ -32,3 +38,99 @@ def test_balance_hash_is_stable_for_equivalent_balances():
 	}
 
 	assert generate_balance_hash(left) == generate_balance_hash(right)
+
+
+@pytest.mark.parametrize('browser_token', [None, 'browser-token'])
+def test_new_anyrouter_auth_and_checkin_flow(monkeypatch, browser_token, capsys):
+	"""验证刷新令牌、浏览器令牌两种入口，以及签到前后余额查询。"""
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	provider = AppConfig.load_from_env().providers['anyrouter']
+	cookies = {'refresh': 'test-cookie'}
+	account = AccountConfig(cookies=cookies, api_user='123')
+	requests = []
+
+	def respond(request):
+		# 全程用本地响应，不使用真实账号或调用站点。
+		requests.append((request.method, request.url.path))
+		assert request.headers['new-api-user'] == '123'
+		if request.url.path == '/api/user/auth/refresh':
+			assert 'authorization' not in request.headers
+			return httpx.Response(200, json={'success': True, 'data': {'access_token': 'refreshed-token'}})
+		assert request.headers['authorization'] == f'Bearer {browser_token or "refreshed-token"}'
+		if request.url.path == '/api/user/self':
+			return httpx.Response(200, json={'success': True, 'data': {'quota': 500000, 'used_quota': 0}})
+		assert request.method == 'POST' and request.url.path == '/api/user/checkin'
+		return httpx.Response(200, json={'success': True, 'data': {'quota_awarded': 12500000}})
+
+	# 被测流程自己负责打开和关闭 Client，测试只替换网络传输。
+	with patch('checkin.httpx.Client', return_value=httpx.Client(transport=httpx.MockTransport(respond))):
+		success, before, after = run_check_in_requests(
+			cookies, account, '测试账号', provider, access_token_override=browser_token
+		)
+	assert success is True and before is not None and after is not None
+	assert before['quota'] == after['quota'] == 1
+	assert requests == ([('POST', '/api/user/auth/refresh')] if not browser_token else []) + [
+		('GET', '/api/user/self'),
+		('POST', '/api/user/checkin'),
+		('GET', '/api/user/self'),
+	]
+	assert 'browser-token' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+	'payload, expected',
+	[
+		({'success': True}, True),
+		({'success': False, 'message': 'You can only check in once per day'}, True),
+		({'success': False, 'message_key': '已签到'}, True),
+		({'success': False, 'code': 0, 'message': 'Unauthorized'}, False),
+		({'ret': 1}, True),
+		({'code': 0}, True),
+		([], False),
+		('<html><script>success = false</script></html>', False),
+	],
+)
+def test_checkin_response_does_not_report_false_success(payload, expected):
+	"""覆盖新版重复签到、旧版返回格式，以及 HTTP 200 的 WAF 验证页面。"""
+	provider = ProviderConfig(name='test', domain='https://example.com')
+	response = httpx.Response(200, text=payload) if isinstance(payload, str) else httpx.Response(200, json=payload)
+	client = SimpleNamespace(post=lambda *args, **kwargs: response)
+	assert execute_check_in(client, '测试账号', provider, {}) is expected
+
+
+def test_expired_refresh_cookie_stops_before_checkin(monkeypatch, capsys):
+	"""刷新失败时不能继续签到，也不能把失效会话误报为成功。"""
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	provider = AppConfig.load_from_env().providers['anyrouter']
+	cookies = {'session': 'old-cookie'}
+	account = AccountConfig(cookies=cookies, api_user='123')
+	requests = []
+
+	def respond(request):
+		# 只允许一次刷新请求，后续调用会被断言发现。
+		requests.append(request.url.path)
+		return httpx.Response(401, json={'success': False, 'code': 'AUTH_UNAUTHORIZED'})
+
+	# Client 的上下文由被测函数持有，避免重复进入同一个实例。
+	with patch('checkin.httpx.Client', return_value=httpx.Client(transport=httpx.MockTransport(respond))):
+		assert run_check_in_requests(cookies, account, '测试账号', provider) == (False, None, None)
+	assert requests == ['/api/user/auth/refresh']
+	assert '邮箱密码登录' in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_fresh_waf_cookies_replace_old_configured_values(monkeypatch):
+	"""用户复制完整 Cookie 时，旧 WAF 值不能覆盖浏览器刚取得的新值。"""
+	provider = ProviderConfig(
+		name='test', domain='https://example.com', bypass_method='waf_cookies', waf_cookie_names=['acw_tc']
+	)
+
+	async def fresh_cookies(*args, **kwargs):
+		# 仅模拟本机浏览器取得的 WAF 值。
+		return {'acw_tc': 'fresh'}
+
+	monkeypatch.setattr('checkin.get_waf_cookies_with_browser', fresh_cookies)
+	assert await prepare_cookies('测试账号', provider, {'session': 'session-cookie', 'acw_tc': 'stale'}) == {
+		'session': 'session-cookie',
+		'acw_tc': 'fresh',
+	}
